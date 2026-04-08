@@ -2794,6 +2794,15 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
         } else if (fp.GetHitFileLevel() >= 2) {
           RecordTick(db_statistics_, GET_HIT_L2_AND_UP);
         }
+        // Per-level hit counters (L2-L6)
+        switch (fp.GetHitFileLevel()) {
+          case 2: RecordTick(db_statistics_, GET_HIT_L2); break;
+          case 3: RecordTick(db_statistics_, GET_HIT_L3); break;
+          case 4: RecordTick(db_statistics_, GET_HIT_L4); break;
+          case 5: RecordTick(db_statistics_, GET_HIT_L5); break;
+          case 6: RecordTick(db_statistics_, GET_HIT_L6); break;
+          default: break;
+        }
 
         PERF_COUNTER_BY_LEVEL_ADD(user_key_return_count, 1,
                                   fp.GetHitFileLevel());
