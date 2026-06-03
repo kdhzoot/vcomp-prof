@@ -128,6 +128,7 @@ DEFINE_string(
     "compact0,"
     "compact1,"
     "waitforcompaction,"
+    "coverage,"
     "multireadrandom,"
     "multiscan,"
     "mixgraph,"
@@ -230,6 +231,7 @@ DEFINE_string(
     "\tcompact0  -- compact L0 into L1\n"
     "\tcompact1  -- compact L1 into L2\n"
     "\twaitforcompaction - pause until compaction is (probably) done\n"
+    "\tcoverage - dump per-level key-range coverage\n"
     "\tflush - flush the memtable\n"
     "\topenandcompact -- Open DB and compact all files to bottommost level, "
     "writing output to separate directory without modifying source DB. "
@@ -4231,6 +4233,8 @@ class Benchmark {
         CompactLevel(1);
       } else if (name == "waitforcompaction") {
         WaitForCompaction();
+      } else if (name == "coverage") {
+        DumpLevelCoverage();
       } else if (name == "flush") {
         Flush();
       } else if (name == "crc32c") {
@@ -9290,6 +9294,111 @@ class Benchmark {
     }
     for (const auto& db_with_cfh : multi_dbs_) {
       db_with_cfh.db->CompactRange(cro, nullptr, nullptr);
+    }
+  }
+
+  // Dump per-level coverage metrics. For each level, prints:
+  //  - file count
+  //  - total size
+  //  - union of file ranges in uint64-key space
+  //  - gap fraction: fraction of the level-wide span that is NOT in any file
+  void DumpLevelCoverage() {
+    auto dump = [](DB* db, const std::string& name) {
+      std::vector<LiveFileMetaData> files;
+      db->GetLiveFilesMetaData(&files);
+
+      auto to_u64 = [](const std::string& s) -> uint64_t {
+        uint64_t k = 0;
+        if (s.size() >= 8) {
+          for (int b = 0; b < 8; b++) {
+            k = (k << 8) | static_cast<uint8_t>(s[b]);
+          }
+        }
+        return k;
+      };
+
+      std::map<int, std::vector<std::pair<uint64_t, uint64_t>>> by_level;
+      std::map<int, uint64_t> size_by_level;
+      std::map<int, size_t> count_by_level;
+      for (const auto& f : files) {
+        uint64_t lo = to_u64(f.smallestkey);
+        uint64_t hi = to_u64(f.largestkey);
+        by_level[f.level].emplace_back(lo, hi);
+        size_by_level[f.level] += f.size;
+        count_by_level[f.level]++;
+      }
+
+      fprintf(stdout,
+              "=== coverage(%s) ===\n"
+              "%5s %6s %10s %20s %20s %15s %15s %8s\n",
+              name.c_str(), "level", "files", "size_MB", "key_min", "key_max",
+              "union_span", "files_span", "cov_pct");
+
+      // Per-file dump for L1 only.
+      if (by_level.count(1)) {
+        fprintf(stdout, "  L1 files (sorted by smallest):\n");
+        auto ranges1 = by_level[1];
+        std::sort(ranges1.begin(), ranges1.end());
+        uint64_t prev_hi = 0;
+        for (size_t i = 0; i < ranges1.size(); i++) {
+          uint64_t lo = ranges1[i].first;
+          uint64_t hi = ranges1[i].second;
+          uint64_t width = hi - lo;
+          long long gap = i > 0 ? static_cast<long long>(lo) -
+                                      static_cast<long long>(prev_hi) - 1
+                                : 0;
+          fprintf(stdout, "    [%zu] %12lu .. %12lu width=%12lu gap=%+lld\n",
+                  i, static_cast<unsigned long>(lo),
+                  static_cast<unsigned long>(hi),
+                  static_cast<unsigned long>(width), gap);
+          prev_hi = hi;
+        }
+      }
+
+      for (auto& kv : by_level) {
+        int lvl = kv.first;
+        auto& ranges = kv.second;
+        std::sort(ranges.begin(), ranges.end());
+        uint64_t level_min = ranges.front().first;
+        uint64_t level_max = ranges.back().second;
+        uint64_t level_span = level_max - level_min;
+
+        uint64_t files_span = 0;
+        uint64_t union_span = 0;
+        uint64_t cur_lo = ranges[0].first;
+        uint64_t cur_hi = ranges[0].second;
+        for (size_t i = 0; i < ranges.size(); i++) {
+          files_span += (ranges[i].second - ranges[i].first);
+          if (i == 0) {
+            continue;
+          }
+          if (ranges[i].first <= cur_hi) {
+            cur_hi = std::max(cur_hi, ranges[i].second);
+          } else {
+            union_span += (cur_hi - cur_lo);
+            cur_lo = ranges[i].first;
+            cur_hi = ranges[i].second;
+          }
+        }
+        union_span += (cur_hi - cur_lo);
+
+        double cov_pct =
+            level_span > 0 ? 100.0 * union_span / level_span : 0.0;
+
+        fprintf(stdout,
+                "%5d %6zu %10.1f %20lu %20lu %15lu %15lu %7.2f%%\n",
+                lvl, count_by_level[lvl], size_by_level[lvl] / 1048576.0,
+                static_cast<unsigned long>(level_min),
+                static_cast<unsigned long>(level_max),
+                static_cast<unsigned long>(union_span),
+                static_cast<unsigned long>(files_span), cov_pct);
+      }
+    };
+    if (db_.db != nullptr) {
+      dump(db_.db, db_.db->GetName());
+    }
+    for (auto& d : multi_dbs_) {
+      dump(d.db, d.db->GetName());
     }
   }
 
