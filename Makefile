@@ -1791,6 +1791,10 @@ options_util_test: $(OBJ_DIR)/utilities/options/options_util_test.o $(TEST_LIBRA
 db_bench_tool_test: $(OBJ_DIR)/tools/db_bench_tool_test.o $(BENCH_OBJECTS) $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
+# Header-only workload helpers do not depend on debug-only DB test hooks.
+ycsb_generators_test: $(OBJ_DIR)/tools/ycsb_generators_test.o $(GTEST)
+	$(AM_LINK)
+
 trace_analyzer_test: $(OBJ_DIR)/tools/trace_analyzer_test.o $(ANALYZE_OBJECTS) $(TOOLS_LIBRARY) $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 

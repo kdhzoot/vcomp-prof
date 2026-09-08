@@ -76,6 +76,7 @@
 #include "test_util/testutil.h"
 #include "test_util/transaction_test_util.h"
 #include "tools/simulated_hybrid_file_system.h"
+#include "tools/ycsb_generators.h"
 #include "util/cast_util.h"
 #include "util/compression.h"
 #include "util/crc32c.h"
@@ -2233,55 +2234,6 @@ class YCSBHotspotIntegerGenerator {
   double hotOpnFraction_;
 };
 
-class YCSBSkewedLatestGenerator {
- public:
-  YCSBSkewedLatestGenerator(std::atomic<int64_t>* basis) : basis_(basis) {}
-  int64_t nextValue(Random64* rand) {
-    int64_t itemcount = basis_->load(std::memory_order_acquire);
-    if (itemcount <= 0) return 0;
-    if (itemcount != last_itemcount_) {
-      last_itemcount_ = itemcount;
-      zetan_ = ApproximateZeta(itemcount);
-      eta_ = (1.0 - std::pow(2.0 / itemcount, 1 - theta_)) /
-             (1.0 - zeta2theta_ / zetan_);
-    }
-    double u = static_cast<double>(rand->Next()) / 18446744073709551616.0;
-    double uz = u * zetan_;
-    int64_t zipf;
-    if (uz < 1.0) {
-      zipf = 0;
-    } else if (uz < 1.0 + std::pow(0.5, theta_)) {
-      zipf = 1;
-    } else {
-      zipf = static_cast<int64_t>(
-          itemcount * std::pow(eta_ * u - eta_ + 1, alpha_));
-      if (zipf >= itemcount) zipf = itemcount - 1;
-    }
-    return itemcount - zipf - 1;
-  }
- private:
-  static double ApproximateZeta(int64_t n) {
-    if (n <= 0) return 0.0;
-    if (n <= 1000000) {
-      return YCSBZipfianGenerator::zetastatic(0, n, theta_, 0);
-    }
-    double nd = static_cast<double>(n);
-    double one_minus_theta = 1.0 - theta_;
-    double integral =
-        (std::pow(nd, one_minus_theta) - 1.0) / one_minus_theta;
-    double endpoint = 0.5 * (1.0 + std::pow(nd, -theta_));
-    double correction =
-        (theta_ / 12.0) * (1.0 - std::pow(nd, -(theta_ + 1.0)));
-    return integral + endpoint + correction;
-  }
-  std::atomic<int64_t>* basis_;
-  int64_t last_itemcount_ = -1;
-  double zetan_ = 0, eta_ = 0;
-  static constexpr double theta_ = YCSBZipfianGenerator::ZIPFIAN_CONSTANT;
-  static constexpr double zeta2theta_ = 1.5025000000000002;
-  static constexpr double alpha_ = 1.0 / (1.0 - theta_);
-};
-
 class YCSBSequentialGenerator {
  public:
   YCSBSequentialGenerator(int64_t countstart, int64_t countend)
@@ -2293,19 +2245,6 @@ class YCSBSequentialGenerator {
  private:
   int64_t countstart_, interval_;
   std::atomic<int64_t> counter_;
-};
-
-class YCSBExponentialGenerator {
- public:
-  YCSBExponentialGenerator(double percentile, double range)
-      : gamma_(-std::log(1.0 - percentile / 100.0) / range) {}
-  double nextValue(Random64* rand) {
-    double u = static_cast<double>(rand->Next()) / 18446744073709551616.0;
-    if (u >= 1.0) u = 0.9999999999999999;
-    return -std::log(1.0 - u) / gamma_;
-  }
- private:
-  double gamma_;
 };
 
 class YCSBDiscreteGenerator {
@@ -2369,10 +2308,8 @@ class YCSBKeyChooserHotspot : public YCSBKeyChooserBase {
 
 class YCSBKeyChooserLatest : public YCSBKeyChooserBase {
  public:
-  explicit YCSBKeyChooserLatest(std::atomic<int64_t>* basis)
-      : gen_(basis) {}
-  int64_t nextKeynum(Random64* rand, int64_t) override {
-    return gen_.nextValue(rand);
+  int64_t nextKeynum(Random64* rand, int64_t last_inserted) override {
+    return gen_.nextValue(last_inserted + 1, rand);
   }
  private:
   YCSBSkewedLatestGenerator gen_;
@@ -2390,17 +2327,12 @@ class YCSBKeyChooserSequential : public YCSBKeyChooserBase {
 
 class YCSBKeyChooserExponential : public YCSBKeyChooserBase {
  public:
-  YCSBKeyChooserExponential(double pct, double frac)
-      : gen_(pct, frac), last_inserted_(0) {}
+  YCSBKeyChooserExponential(double pct, double range) : gen_(pct, range) {}
   int64_t nextKeynum(Random64* rand, int64_t last_inserted) override {
-    last_inserted_ = last_inserted;
-    double v = gen_.nextValue(rand);
-    int64_t ret = last_inserted - static_cast<int64_t>(v);
-    return ret < 0 ? 0 : ret;
+    return last_inserted - gen_.NextOffset(last_inserted, rand);
   }
  private:
   YCSBExponentialGenerator gen_;
-  int64_t last_inserted_;
 };
 
 static void AppendWithSpace(std::string* str, Slice msg) {
@@ -3210,12 +3142,11 @@ class Benchmark {
   std::unique_ptr<YCSBDiscreteGenerator> ycsb_operation_chooser_;
   std::unique_ptr<YCSBKeyChooserBase> ycsb_key_chooser_;
   std::unique_ptr<YCSBScanLengthGen> ycsb_scan_length_gen_;
-  std::atomic<int64_t> ycsb_insert_key_counter_{0};
+  std::unique_ptr<YCSBAcknowledgedCounter> ycsb_insert_keys_;
   int64_t ycsb_recordcount_{0};
   int64_t ycsb_operationcount_{0};
-  int64_t ycsb_insertstart_{0};
-  int64_t ycsb_insertcount_{0};
-  std::atomic<int64_t>* ycsb_insert_counter_ptr_{nullptr};
+  int64_t ycsb_keyspace_end_{0};
+  std::string ycsb_request_distribution_;
 
   class ErrorHandlerListener : public EventListener {
    public:
@@ -3907,12 +3838,15 @@ class Benchmark {
   }
 
   void InitYCSBWorkload(const std::string& workload_name) {
+    if (num_ <= 0 || reads_ < 0 || FLAGS_threads <= 0 ||
+        (keys_per_prefix_ > 0 && num_ < keys_per_prefix_)) {
+      fprintf(stderr, "YCSB requires a nonempty key range, nonnegative reads, "
+                      "positive threads, and at least one prefix.\n");
+      ErrorExit();
+    }
     ycsb_recordcount_ = num_;
     ycsb_operationcount_ = reads_;
-    ycsb_insertstart_ = num_;
-    ycsb_insertcount_ = static_cast<int64_t>(reads_ * 0.1);
-    ycsb_insert_key_counter_.store(num_);
-    ycsb_insert_counter_ptr_ = &ycsb_insert_key_counter_;
+    ycsb_insert_keys_.reset(new YCSBAcknowledgedCounter(num_));
 
     double read_p = 0, update_p = 0, insert_p = 0, scan_p = 0, rmw_p = 0;
     std::string req_dist = "zipfian";
@@ -3940,6 +3874,20 @@ class Benchmark {
     if (!FLAGS_ycsb_requestdistribution.empty())
       req_dist = FLAGS_ycsb_requestdistribution;
 
+    for (double p : {read_p, update_p, insert_p, scan_p, rmw_p}) {
+      if (!std::isfinite(p) || p < 0 || p > 1) {
+        fprintf(stderr, "YCSB operation proportions must be finite and in [0, 1].\n");
+        ErrorExit();
+      }
+    }
+    if (insert_p > 0 && (FLAGS_num_multi_db > 1 || FLAGS_use_existing_keys)) {
+      // A single acknowledged frontier cannot describe independent DBs, and
+      // a fixed list of existing keys cannot encode newly allocated IDs.
+      fprintf(stderr, "YCSB inserts require a single DB and "
+                      "--use_existing_keys=false.\n");
+      ErrorExit();
+    }
+
     ycsb_operation_chooser_.reset(new YCSBDiscreteGenerator());
     if (read_p > 0) ycsb_operation_chooser_->addValue(read_p, 0);
     if (update_p > 0) ycsb_operation_chooser_->addValue(update_p, 1);
@@ -3953,25 +3901,39 @@ class Benchmark {
 
     int64_t lb = 0;
     int64_t ub = num_ - 1;
-    int64_t expected_inserts = static_cast<int64_t>(reads_ * insert_p * 2.0);
-    int64_t keyspace_end = num_ + expected_inserts;
+    const double weight_sum = read_p + update_p + insert_p + scan_p + rmw_p;
+    // Duration ignores the operation limit. Start with the loaded range and
+    // grow as inserts finish, rather than rejecting candidates from a large,
+    // unrelated --reads forecast (which may be a sentinel in timed runs).
+    ycsb_keyspace_end_ = YCSBInitialKeyspaceEnd(
+        num_, FLAGS_duration > 0 ? 0 : reads_, FLAGS_threads,
+        weight_sum > 0 ? insert_p / weight_sum : 0);
+    ycsb_key_chooser_.reset();
 
     if (req_dist == "uniform") {
       ycsb_key_chooser_.reset(new YCSBKeyChooserUniform(lb, ub));
     } else if (req_dist == "zipfian") {
-      ycsb_key_chooser_.reset(new YCSBKeyChooserZipfian(lb, keyspace_end - 1));
+      // Construct per worker so duration-based runs can grow their range.
     } else if (req_dist == "latest") {
-      ycsb_key_chooser_.reset(new YCSBKeyChooserLatest(&ycsb_insert_key_counter_));
+      // The cached distribution parameters are mutable and must be private
+      // to each worker. The committed insertion frontier is shared instead.
     } else if (req_dist == "hotspot") {
       ycsb_key_chooser_.reset(new YCSBKeyChooserHotspot(
           lb, ub, FLAGS_ycsb_hotspotdatafraction, FLAGS_ycsb_hotspotopnfraction));
     } else if (req_dist == "sequential") {
       ycsb_key_chooser_.reset(new YCSBKeyChooserSequential(lb, ub));
     } else if (req_dist == "exponential") {
-      ycsb_key_chooser_.reset(new YCSBKeyChooserExponential(95.0, 0.8571428571));
+      ycsb_key_chooser_.reset(
+          new YCSBKeyChooserExponential(95.0, num_ * 0.8571428571));
     } else {
-      ycsb_key_chooser_.reset(new YCSBKeyChooserZipfian(lb, keyspace_end - 1));
+      req_dist = "zipfian";
     }
+    ycsb_request_distribution_ = req_dist;
+    fprintf(stdout,
+            "YCSB: records=%" PRId64 " ops/thread=%" PRId64
+            " threads=%d keyspace_end=%" PRId64 " distribution=%s\n",
+            ycsb_recordcount_, ycsb_operationcount_, FLAGS_threads,
+            ycsb_keyspace_end_, req_dist.c_str());
 
     int minscan = FLAGS_ycsb_minscanlength;
     int maxscan = FLAGS_ycsb_maxscanlength;
@@ -8935,36 +8897,51 @@ class Benchmark {
     }
   }
 
-  // Writes and deletes random keys without overwriting keys.
-  //
-  // This benchmark is intended to partially replicate the behavior of MyRocks
+  // YCSB operation mixes over the existing db_bench key/value representation.
   void YCSBWorkload(ThreadState* thread) {
     ReadOptions options = read_options_;
     RandomGenerator gen;
     std::string value;
     std::unique_ptr<const char[]> key_guard;
     Slice key = AllocateKey(&key_guard);
+    std::unique_ptr<YCSBKeyChooserBase> local_key_chooser;
+    int64_t keyspace_end = ycsb_keyspace_end_;
+    if (ycsb_request_distribution_ == "latest") {
+      local_key_chooser.reset(new YCSBKeyChooserLatest());
+    } else if (ycsb_request_distribution_ == "zipfian") {
+      local_key_chooser.reset(new YCSBKeyChooserZipfian(0, keyspace_end - 1));
+    }
+    YCSBKeyChooserBase* key_chooser = local_key_chooser
+                                        ? local_key_chooser.get()
+                                        : ycsb_key_chooser_.get();
     Duration duration(FLAGS_duration, ycsb_operationcount_);
 
     uint64_t gets = 0, puts = 0, seeks = 0, rmw = 0;
     uint64_t get_found = 0;
     uint64_t total_scan_length = 0;
+    uint64_t total_scan_requested = 0;
 
     while (!duration.Done(1)) {
       int op = ycsb_operation_chooser_->nextValue(&thread->rand);
       int64_t keynum;
-      int64_t itemcount =
-          ycsb_insert_key_counter_.load(std::memory_order_acquire);
-      int64_t last_inserted = itemcount - 1;
-      int64_t max_key = ycsb_recordcount_ + itemcount;
+      const int64_t last_inserted = ycsb_insert_keys_->Last();
+      if (ycsb_request_distribution_ == "zipfian" &&
+          last_inserted >= keyspace_end) {
+        // --duration is not bounded by --reads. Keep newly acknowledged keys
+        // selectable even after the initial insertion forecast is exhausted.
+        keyspace_end = YCSBExpandKeyspaceEnd(keyspace_end, last_inserted);
+        local_key_chooser.reset(new YCSBKeyChooserZipfian(0, keyspace_end - 1));
+        key_chooser = local_key_chooser.get();
+      }
       DB* db = SelectDB(thread);
 
       switch (op) {
         case 0: {  // READ
           do {
-            keynum = ycsb_key_chooser_->nextKeynum(&thread->rand, last_inserted);
+            keynum = key_chooser->nextKeynum(&thread->rand, last_inserted);
           } while (keynum > last_inserted);
-          GenerateKeyFromInt(static_cast<uint64_t>(keynum), max_key, &key);
+          GenerateKeyFromInt(static_cast<uint64_t>(keynum), ycsb_recordcount_,
+                             &key);
           Status s = db->Get(options, key, &value);
           if (!s.ok() && !s.IsNotFound()) {
             fprintf(stderr, "Get error: %s\n", s.ToString().c_str());
@@ -8976,21 +8953,9 @@ class Benchmark {
         }
         case 1: {  // UPDATE
           do {
-            keynum = ycsb_key_chooser_->nextKeynum(&thread->rand, last_inserted);
+            keynum = key_chooser->nextKeynum(&thread->rand, last_inserted);
           } while (keynum > last_inserted);
-          GenerateKeyFromInt(static_cast<uint64_t>(keynum), max_key, &key);
-          Status s = db->Put(write_options_, key, gen.Generate());
-          if (!s.ok()) {
-            fprintf(stderr, "Put error: %s\n", s.ToString().c_str());
-            ErrorExit();
-          }
-          puts++;
-          thread->stats.FinishedOps(nullptr, db, 1, kWrite);
-          break;
-        }
-        case 2: {  // INSERT
-          keynum = ycsb_insert_key_counter_++;
-          GenerateKeyFromInt(static_cast<uint64_t>(keynum), max_key + 1000,
+          GenerateKeyFromInt(static_cast<uint64_t>(keynum), ycsb_recordcount_,
                              &key);
           Status s = db->Put(write_options_, key, gen.Generate());
           if (!s.ok()) {
@@ -9001,28 +8966,52 @@ class Benchmark {
           thread->stats.FinishedOps(nullptr, db, 1, kWrite);
           break;
         }
+        case 2: {  // INSERT
+          keynum = ycsb_insert_keys_->Next();
+          // Keep the prefix mapping fixed at the same size used by loading.
+          GenerateKeyFromInt(static_cast<uint64_t>(keynum), ycsb_recordcount_,
+                             &key);
+          Status s = db->Put(write_options_, key, gen.Generate());
+          if (!s.ok()) {
+            fprintf(stderr, "Put error: %s\n", s.ToString().c_str());
+            ErrorExit();
+          }
+          ycsb_insert_keys_->Acknowledge(keynum);
+          puts++;
+          thread->stats.FinishedOps(nullptr, db, 1, kWrite);
+          break;
+        }
         case 3: {  // SCAN
           do {
-            keynum = ycsb_key_chooser_->nextKeynum(&thread->rand, last_inserted);
+            keynum = key_chooser->nextKeynum(&thread->rand, last_inserted);
           } while (keynum > last_inserted);
           int64_t scanlen = ycsb_scan_length_gen_->nextValue(&thread->rand);
           if (scanlen < 1) scanlen = 1;
-          GenerateKeyFromInt(static_cast<uint64_t>(keynum), max_key, &key);
+          GenerateKeyFromInt(static_cast<uint64_t>(keynum), ycsb_recordcount_,
+                             &key);
           std::unique_ptr<Iterator> iter(db->NewIterator(options));
           iter->Seek(key);
           for (int64_t i = 0; i < scanlen && iter->Valid(); i++) {
+            ++total_scan_length;
             iter->Next();
           }
+          const Status scan_status = iter->status();
+          if (!scan_status.ok()) {
+            fprintf(stderr, "YCSB scan error: %s\n",
+                    scan_status.ToString().c_str());
+            ErrorExit();
+          }
           seeks++;
-          total_scan_length += static_cast<uint64_t>(scanlen);
+          total_scan_requested += static_cast<uint64_t>(scanlen);
           thread->stats.FinishedOps(nullptr, db, 1, kSeek);
           break;
         }
         case 4: {  // READMODIFYWRITE
           do {
-            keynum = ycsb_key_chooser_->nextKeynum(&thread->rand, last_inserted);
+            keynum = key_chooser->nextKeynum(&thread->rand, last_inserted);
           } while (keynum > last_inserted);
-          GenerateKeyFromInt(static_cast<uint64_t>(keynum), max_key, &key);
+          GenerateKeyFromInt(static_cast<uint64_t>(keynum), ycsb_recordcount_,
+                             &key);
           Status s = db->Get(options, key, &value);
           if (!s.ok() && !s.IsNotFound()) {
             fprintf(stderr, "Get error: %s\n", s.ToString().c_str());
@@ -9041,13 +9030,17 @@ class Benchmark {
       }
     }
 
-    char msg[256];
+    char msg[384];
     snprintf(msg, sizeof(msg),
              "( Gets:%" PRIu64 " Puts:%" PRIu64 " Seek:%" PRIu64
              " ReadModifyWrite:%" PRIu64 ", reads %" PRIu64 " in %" PRIu64
-             " found, avg size: 0.0 value, %.1f scan)",
+             " found, avg size: 0.0 value, %.1f scan, "
+             "%.1f requested scan; scanned:%" PRIu64
+             " keyspace_end:%" PRId64 ")",
              gets, puts, seeks, rmw, get_found, gets,
-             seeks > 0 ? static_cast<double>(total_scan_length) / seeks : 0.0);
+             seeks > 0 ? static_cast<double>(total_scan_length) / seeks : 0.0,
+             seeks > 0 ? static_cast<double>(total_scan_requested) / seeks : 0.0,
+             total_scan_length, keyspace_end);
     thread->stats.AddMessage(msg);
   }
 

@@ -1595,6 +1595,12 @@ if(WITH_TESTS)
       endif()
   endforeach(sourcefile ${TESTS})
 
+  add_executable(ycsb_generators_test${ARTIFACT_SUFFIX}
+      tools/ycsb_generators_test.cc)
+  target_link_libraries(ycsb_generators_test${ARTIFACT_SUFFIX} gtest)
+  gtest_discover_tests(ycsb_generators_test${ARTIFACT_SUFFIX})
+  add_dependencies(rocksdb_check ycsb_generators_test${ARTIFACT_SUFFIX})
+
   if(WIN32)
     # C executables must link to a shared object
     if(ROCKSDB_BUILD_SHARED)
