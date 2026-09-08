@@ -103,6 +103,17 @@ class FlushJob {
   void RecordFlushIOStats();
   Status WriteLevel0Table();
 
+  struct FlushBreakdownStats {
+    std::atomic<uint64_t> sort_nanos{0};
+    std::atomic<uint64_t> write_nanos{0};
+    std::atomic<uint64_t> compress_nanos{0};
+    std::atomic<uint64_t> sst_build_nanos{0};
+  };
+
+  void LogFlushBreakdown(const Status& status, uint64_t total_tracked_micros,
+                         uint64_t input_entries, uint64_t input_bytes,
+                         bool mempurge_succeeded) const;
+
   // Memtable Garbage Collection algorithm: a MemPurge takes the list
   // of immutable memtables and filters out (or "purge") the outdated bytes
   // out of it. The output (the filtered bytes, or "useful payload") is
@@ -232,6 +243,8 @@ class FlushJob {
   // `earliest_snapshot_` will be output to the proximal level had it gone
   // through a compaction to the last level.
   SequenceNumber preclude_last_level_min_seqno_ = kMaxSequenceNumber;
+
+  FlushBreakdownStats flush_breakdown_stats_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

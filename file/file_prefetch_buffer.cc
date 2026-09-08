@@ -15,6 +15,7 @@
 #include "file/random_access_file_reader.h"
 #include "monitoring/histogram.h"
 #include "monitoring/iostats_context_imp.h"
+#include "monitoring/vcomp_compaction_profiler.h"
 #include "port/port.h"
 #include "test_util/sync_point.h"
 #include "util/random.h"
@@ -97,13 +98,18 @@ Status FilePrefetchBuffer::Read(BufferInfo* buf, const IOOptions& opts,
   Slice result;
   Status s;
   char* to_buf = nullptr;
-  if (use_fs_buffer) {
-    s = FSBufferDirectRead(reader, buf, opts, start_offset + aligned_useful_len,
-                           read_len, result);
-  } else {
-    to_buf = buf->buffer_.BufferStart() + aligned_useful_len;
-    s = reader->Read(opts, start_offset + aligned_useful_len, read_len, &result,
-                     to_buf, /*aligned_buf=*/nullptr);
+  {
+    VCompCompactionProfileTimer vcomp_read_timer(
+        VCompCompactionProfileReadCounter(), clock_);
+    if (use_fs_buffer) {
+      s = FSBufferDirectRead(reader, buf, opts,
+                             start_offset + aligned_useful_len, read_len,
+                             result);
+    } else {
+      to_buf = buf->buffer_.BufferStart() + aligned_useful_len;
+      s = reader->Read(opts, start_offset + aligned_useful_len, read_len,
+                       &result, to_buf, /*aligned_buf=*/nullptr);
+    }
   }
 
 #ifndef NDEBUG
@@ -152,8 +158,13 @@ Status FilePrefetchBuffer::ReadAsync(BufferInfo* buf, const IOOptions& opts,
   req.scratch = buf->buffer_.BufferStart();
   buf->async_req_len_ = req.len;
 
-  Status s = reader->ReadAsync(req, opts, fp, buf, &(buf->io_handle_),
-                               &(buf->del_fn_), /*aligned_buf =*/nullptr);
+  Status s;
+  {
+    VCompCompactionProfileTimer vcomp_read_timer(
+        VCompCompactionProfileReadCounter(), clock_);
+    s = reader->ReadAsync(req, opts, fp, buf, &(buf->io_handle_),
+                          &(buf->del_fn_), /*aligned_buf =*/nullptr);
+  }
   req.status.PermitUncheckedError();
   if (s.ok()) {
     if (usage_ == FilePrefetchBufferUsage::kUserScanPrefetch) {

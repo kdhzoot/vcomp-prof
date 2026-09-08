@@ -11,6 +11,7 @@
 #include "db/compaction/compaction_outputs.h"
 
 #include "db/builder.h"
+#include "monitoring/vcomp_compaction_profiler.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -33,7 +34,9 @@ Status CompactionOutputs::Finish(
     relevant_mapping.SetCapacity(kMaxSeqnoTimePairsPerSST);
     builder_->SetSeqnoTimeTableProperties(relevant_mapping,
                                           meta->oldest_ancester_time);
-    s = builder_->Finish();
+    VCompCompactionProfileMeasureExclusiveSstBuild(
+        compaction_->immutable_options().clock,
+        [&]() { s = builder_->Finish(); });
 
   } else {
     builder_->Abandon();
@@ -373,72 +376,78 @@ Status CompactionOutputs::AddToOutput(
     // 2. range tombstone may be dropped at bottommost level.
     return s;
   }
-  const Slice& key = c_iter.key();
-  if (ShouldStopBefore(c_iter) && HasBuilder()) {
-    s = close_file_func(c_iter.InputStatus(), prev_iter_output_internal_key,
-                        key, &c_iter, *this);
-    if (!s.ok()) {
-      return s;
-    }
-    // reset grandparent information
-    grandparent_boundary_switched_num_ = 0;
-    grandparent_overlapped_bytes_ =
-        GetCurrentKeyGrandparentOverlappedBytes(key);
-    if (UNLIKELY(is_range_del)) {
-      // lower bound for this new output file, this is needed as the lower bound
-      // does not come from the smallest point key in this case.
-      range_tombstone_lower_bound_.DecodeFrom(key);
-    } else {
-      range_tombstone_lower_bound_.Clear();
-    }
-  }
+  VCompCompactionProfileMeasureExclusiveSstBuild(
+      compaction_->immutable_options().clock, [&]() {
+        const Slice& key = c_iter.key();
+        if (ShouldStopBefore(c_iter) && HasBuilder()) {
+          s = close_file_func(c_iter.InputStatus(),
+                              prev_iter_output_internal_key, key, &c_iter,
+                              *this);
+          if (!s.ok()) {
+            return;
+          }
+          // Reset grandparent and boundary state for the next output SST.
+          grandparent_boundary_switched_num_ = 0;
+          grandparent_overlapped_bytes_ =
+              GetCurrentKeyGrandparentOverlappedBytes(key);
+          if (UNLIKELY(is_range_del)) {
+            // Range tombstones may define a lower bound independent of the
+            // first point key in the new output SST.
+            range_tombstone_lower_bound_.DecodeFrom(key);
+          } else {
+            range_tombstone_lower_bound_.Clear();
+          }
+        }
 
-  // Open output file if necessary
-  if (!HasBuilder()) {
-    s = open_file_func(*this);
-    if (!s.ok()) {
-      return s;
-    }
-  }
+        // Open output file if necessary.
+        if (!HasBuilder()) {
+          s = open_file_func(*this);
+          if (!s.ok()) {
+            return;
+          }
+        }
 
-  // c_iter may emit range deletion keys, so update `last_key_for_partitioner_`
-  // here before returning below when `is_range_del` is true
-  if (partitioner_) {
-    last_key_for_partitioner_.assign(c_iter.user_key().data_,
-                                     c_iter.user_key().size_);
-  }
+        // c_iter may emit range deletion keys, so update
+        // `last_key_for_partitioner_` before returning below.
+        if (partitioner_) {
+          last_key_for_partitioner_.assign(c_iter.user_key().data_,
+                                           c_iter.user_key().size_);
+        }
 
-  if (UNLIKELY(is_range_del)) {
-    return s;
-  }
+        if (UNLIKELY(is_range_del)) {
+          return;
+        }
 
-  assert(builder_ != nullptr);
-  const Slice& value = c_iter.value();
-  s = current_output().validator.Add(key, value);
-  if (!s.ok()) {
-    return s;
-  }
-  builder_->Add(key, value);
+        assert(builder_ != nullptr);
+        const Slice& value = c_iter.value();
+        s = current_output().validator.Add(key, value);
+        if (s.ok()) {
+          builder_->Add(key, value);
+        }
+        if (!s.ok()) {
+          return;
+        }
 
-  stats_.num_output_records++;
-  current_output_file_size_ = builder_->EstimatedFileSize();
+        stats_.num_output_records++;
+        current_output_file_size_ = builder_->EstimatedFileSize();
 
-  if (blob_garbage_meter_) {
-    s = blob_garbage_meter_->ProcessOutFlow(key, value);
-  }
+        if (blob_garbage_meter_) {
+          s = blob_garbage_meter_->ProcessOutFlow(key, value);
+        }
 
-  if (!s.ok()) {
-    return s;
-  }
+        if (!s.ok()) {
+          return;
+        }
 
-  const ParsedInternalKey& ikey = c_iter.ikey();
-  if (ikey.type == kTypeValuePreferredSeqno) {
-    SequenceNumber preferred_seqno = ParsePackedValueForSeqno(value);
-    smallest_preferred_seqno_ =
-        std::min(smallest_preferred_seqno_, preferred_seqno);
-  }
-  s = current_output().meta.UpdateBoundaries(key, value, ikey.sequence,
-                                             ikey.type);
+        const ParsedInternalKey& ikey = c_iter.ikey();
+        if (ikey.type == kTypeValuePreferredSeqno) {
+          SequenceNumber preferred_seqno = ParsePackedValueForSeqno(value);
+          smallest_preferred_seqno_ =
+              std::min(smallest_preferred_seqno_, preferred_seqno);
+        }
+        s = current_output().meta.UpdateBoundaries(key, value, ikey.sequence,
+                                                   ikey.type);
+      });
 
   return s;
 }

@@ -16,6 +16,7 @@
 #include "logging/logging.h"
 #include "memory/memory_allocator_impl.h"
 #include "monitoring/perf_context_imp.h"
+#include "monitoring/vcomp_compaction_profiler.h"
 #include "rocksdb/compression_type.h"
 #include "rocksdb/env.h"
 #include "table/block_based/block.h"
@@ -255,6 +256,8 @@ void BlockFetcher::ReadBlock(bool retry) {
   if (io_status_.ok()) {
     if (file_->use_direct_io()) {
       PERF_TIMER_GUARD(block_read_time);
+      VCompCompactionProfileTimer vcomp_read_timer(
+          VCompCompactionProfileReadCounter(), ioptions_.clock);
       PERF_CPU_TIMER_GUARD(
           block_read_cpu_time,
           ioptions_.env ? ioptions_.env->GetSystemClock().get() : nullptr);
@@ -265,6 +268,8 @@ void BlockFetcher::ReadBlock(bool retry) {
       used_buf_ = const_cast<char*>(slice_.data());
     } else if (use_fs_scratch_) {
       PERF_TIMER_GUARD(block_read_time);
+      VCompCompactionProfileTimer vcomp_read_timer(
+          VCompCompactionProfileReadCounter(), ioptions_.clock);
       PERF_CPU_TIMER_GUARD(
           block_read_cpu_time,
           ioptions_.env ? ioptions_.env->GetSystemClock().get() : nullptr);
@@ -282,6 +287,8 @@ void BlockFetcher::ReadBlock(bool retry) {
       PrepareBufferForBlockFromFile();
 
       PERF_TIMER_GUARD(block_read_time);
+      VCompCompactionProfileTimer vcomp_read_timer(
+          VCompCompactionProfileReadCounter(), ioptions_.clock);
       PERF_CPU_TIMER_GUARD(
           block_read_cpu_time,
           ioptions_.env ? ioptions_.env->GetSystemClock().get() : nullptr);
@@ -391,6 +398,8 @@ IOStatus BlockFetcher::ReadBlockContents() {
 
   if (do_uncompress_ && compression_type() != kNoCompression) {
     PERF_TIMER_GUARD(block_decompress_time);
+    VCompCompactionProfileTimer vcomp_decompress_timer(
+        VCompCompactionProfileDecompressCounter(), ioptions_.clock);
     // Process the compressed block without trailer
     slice_.size_ = block_size_;
     decomp_args_.compressed_data = slice_;
@@ -446,6 +455,8 @@ IOStatus BlockFetcher::ReadAsyncBlockContents() {
 
         if (do_uncompress_ && compression_type() != kNoCompression) {
           PERF_TIMER_GUARD(block_decompress_time);
+          VCompCompactionProfileTimer vcomp_decompress_timer(
+              VCompCompactionProfileDecompressCounter(), ioptions_.clock);
           // Process the compressed block without trailer
           slice_.size_ = block_size_;
           decomp_args_.compressed_data = slice_;

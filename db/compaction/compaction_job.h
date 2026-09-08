@@ -57,6 +57,7 @@ class TableCache;
 class Version;
 class VersionEdit;
 class VersionSet;
+struct VCompCompactionProfileCounters;
 
 class SubcompactionState;
 
@@ -438,6 +439,41 @@ class CompactionJob {
   Status OpenCompactionOutputFile(SubcompactionState* sub_compact,
                                   CompactionOutputs& outputs);
 
+  struct CompactionBreakdownStats {
+    std::atomic<uint64_t> prepare_micros{0};
+    std::atomic<uint64_t> init_micros{0};
+    std::atomic<uint64_t> run_subcompactions_micros{0};
+    std::atomic<uint64_t> subcompaction_setup_micros{0};
+    std::atomic<uint64_t> process_kv_micros{0};
+    std::atomic<uint64_t> open_output_micros{0};
+    std::atomic<uint64_t> finish_output_micros{0};
+    std::atomic<uint64_t> finalize_subcompaction_micros{0};
+    std::atomic<uint64_t> collect_errors_micros{0};
+    std::atomic<uint64_t> sync_dirs_micros{0};
+    std::atomic<uint64_t> verify_output_micros{0};
+    std::atomic<uint64_t> set_props_micros{0};
+    std::atomic<uint64_t> aggregate_stats_micros{0};
+    std::atomic<uint64_t> input_stats_micros{0};
+    std::atomic<uint64_t> record_verify_micros{0};
+    std::atomic<uint64_t> finalize_run_micros{0};
+    std::atomic<uint64_t> install_stats_micros{0};
+    std::atomic<uint64_t> install_edit_micros{0};
+    std::atomic<uint64_t> log_and_apply_micros{0};
+    std::atomic<uint64_t> install_total_micros{0};
+    std::atomic<uint64_t> read_nanos{0};
+    std::atomic<uint64_t> write_nanos{0};
+    std::atomic<uint64_t> merge_nanos{0};
+    std::atomic<uint64_t> compress_nanos{0};
+    std::atomic<uint64_t> decompress_nanos{0};
+    std::atomic<uint64_t> sst_build_nanos{0};
+  };
+
+  void AddCompactionBreakdownMicros(std::atomic<uint64_t>& counter,
+                                    uint64_t start_micros);
+  void AddCompactionBreakdownNanos(std::atomic<uint64_t>& counter,
+                                   uint64_t nanos);
+  void LogCompactionBreakdown(const Status& status) const;
+
   void RecordDroppedKeys(const CompactionIterationStats& c_iter_stats,
                          CompactionJobStats* compaction_job_stats = nullptr);
 
@@ -512,6 +548,8 @@ class CompactionJob {
 
   // Writer for persisting compaction progress during compaction
   log::Writer* compaction_progress_writer_ = nullptr;
+
+  CompactionBreakdownStats compaction_breakdown_stats_;
 
   // Get table file name in where it's outputting to, which should also be in
   // `output_directory_`.

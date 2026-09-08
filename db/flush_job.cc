@@ -33,6 +33,7 @@
 #include "monitoring/iostats_context_imp.h"
 #include "monitoring/perf_context_imp.h"
 #include "monitoring/thread_status_util.h"
+#include "monitoring/vcomp_compaction_profiler.h"
 #include "port/port.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
@@ -141,6 +142,47 @@ FlushJob::FlushJob(
 
 FlushJob::~FlushJob() { ThreadStatusUtil::ResetThreadStatus(); }
 
+void FlushJob::LogFlushBreakdown(const Status& status,
+                                 uint64_t total_tracked_micros,
+                                 uint64_t input_entries, uint64_t input_bytes,
+                                 bool mempurge_succeeded) const {
+  const auto load_nanos = [](const std::atomic<uint64_t>& counter) {
+    return counter.load(std::memory_order_relaxed);
+  };
+  const uint64_t sort_micros =
+      load_nanos(flush_breakdown_stats_.sort_nanos) / 1000;
+  const uint64_t write_micros =
+      load_nanos(flush_breakdown_stats_.write_nanos) / 1000;
+  const uint64_t compress_micros =
+      load_nanos(flush_breakdown_stats_.compress_nanos) / 1000;
+  const uint64_t sst_build_micros =
+      load_nanos(flush_breakdown_stats_.sst_build_nanos) / 1000;
+  const uint64_t categorized_micros =
+      sort_micros + write_micros + compress_micros + sst_build_micros;
+  const uint64_t other_micros =
+      total_tracked_micros > categorized_micros
+          ? total_tracked_micros - categorized_micros
+          : 0;
+
+  ROCKS_LOG_INFO(
+      db_options_.info_log,
+      "VCOMP_PERF_FLUSH_BREAKDOWN job=%d cf=%s reason=%d memtables=%zu "
+      "input_entries=%" PRIu64 " input_bytes=%" PRIu64
+      " output_files=%d output_bytes=%" PRIu64
+      " status=%s mempurge=%d total_tracked_us=%" PRIu64
+      " sort_us=%" PRIu64 " write_us=%" PRIu64
+      " compress_us=%" PRIu64 " sst_build_us=%" PRIu64
+      " other_us=%" PRIu64 " compression=%s",
+      job_context_->job_id, cfd_->GetName().c_str(),
+      static_cast<int>(flush_reason_), mems_.size(), input_entries, input_bytes,
+      meta_.fd.GetFileSize() > 0 ? 1 : 0, meta_.fd.GetFileSize(),
+      status.ok() ? "ok" : "error", mempurge_succeeded ? 1 : 0,
+      total_tracked_micros, sort_micros, write_micros, compress_micros,
+      sst_build_micros, other_micros,
+      CompressionTypeToString(output_compression_).c_str());
+  LogFlush(db_options_.info_log);
+}
+
 void FlushJob::ReportStartedFlush() {
   ThreadStatusUtil::SetEnableTracking(db_options_.enable_thread_tracking);
   ThreadStatusUtil::SetColumnFamily(cfd_);
@@ -233,6 +275,23 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
                      cfd_->GetName().c_str());
     return Status::OK();
   }
+
+  const uint64_t flush_breakdown_start_micros = clock_->NowMicros();
+  uint64_t flush_breakdown_input_entries = 0;
+  uint64_t flush_breakdown_input_bytes = 0;
+  for (const ReadOnlyMemTable* mem : mems_) {
+    flush_breakdown_input_entries += mem->NumEntries();
+    flush_breakdown_input_bytes += mem->GetDataSize();
+  }
+  VCompCompactionProfileCounters flush_profile_counters;
+  flush_profile_counters.clock = clock_;
+  flush_profile_counters.write_nanos = &flush_breakdown_stats_.write_nanos;
+  flush_profile_counters.sort_nanos = &flush_breakdown_stats_.sort_nanos;
+  flush_profile_counters.compress_nanos =
+      &flush_breakdown_stats_.compress_nanos;
+  flush_profile_counters.sst_build_nanos =
+      &flush_breakdown_stats_.sst_build_nanos;
+  VCompCompactionProfileScope flush_profile_scope(&flush_profile_counters);
 
   // I/O measurement variables
   PerfLevel prev_perf_level = PerfLevel::kEnableTime;
@@ -376,6 +435,15 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     stream << "file_cpu_read_nanos"
            << (IOSTATS(cpu_read_nanos) - prev_cpu_read_nanos);
   }
+
+  const uint64_t flush_breakdown_end_micros = clock_->NowMicros();
+  LogFlushBreakdown(
+      s,
+      flush_breakdown_end_micros >= flush_breakdown_start_micros
+          ? flush_breakdown_end_micros - flush_breakdown_start_micros
+          : 0,
+      flush_breakdown_input_entries, flush_breakdown_input_bytes,
+      mempurge_s.ok());
 
   TEST_SYNC_POINT("FlushJob::End");
   return s;
@@ -993,19 +1061,21 @@ Status FlushJob::WriteLevel0Table() {
           preclude_last_level_min_seqno_ == kMaxSequenceNumber
               ? preclude_last_level_min_seqno_
               : std::min(earliest_snapshot_, preclude_last_level_min_seqno_));
-      s = BuildTable(
-          dbname_, versions_, db_options_, tboptions, file_options_,
-          cfd_->table_cache(), iter.get(), std::move(range_del_iters), &meta_,
-          &blob_file_additions, job_context_->snapshot_seqs, earliest_snapshot_,
-          job_context_->earliest_write_conflict_snapshot,
-          job_context_->GetJobSnapshotSequence(),
-          job_context_->snapshot_checker,
-          mutable_cf_options_.paranoid_file_checks, cfd_->internal_stats(),
-          &io_s, io_tracer_, BlobFileCreationReason::kFlush,
-          seqno_to_time_mapping_.get(), event_logger_, job_context_->job_id,
-          &table_properties_, write_hint, full_history_ts_low, blob_callback_,
-          base_, &memtable_payload_bytes, &memtable_garbage_bytes,
-          &flush_stats);
+      VCompCompactionProfileMeasureExclusiveSstBuild(clock_, [&]() {
+        s = BuildTable(
+            dbname_, versions_, db_options_, tboptions, file_options_,
+            cfd_->table_cache(), iter.get(), std::move(range_del_iters), &meta_,
+            &blob_file_additions, job_context_->snapshot_seqs,
+            earliest_snapshot_, job_context_->earliest_write_conflict_snapshot,
+            job_context_->GetJobSnapshotSequence(),
+            job_context_->snapshot_checker,
+            mutable_cf_options_.paranoid_file_checks, cfd_->internal_stats(),
+            &io_s, io_tracer_, BlobFileCreationReason::kFlush,
+            seqno_to_time_mapping_.get(), event_logger_, job_context_->job_id,
+            &table_properties_, write_hint, full_history_ts_low, blob_callback_,
+            base_, &memtable_payload_bytes, &memtable_garbage_bytes,
+            &flush_stats);
+      });
       TEST_SYNC_POINT_CALLBACK("FlushJob::WriteLevel0Table:s", &s);
       // TODO: Cleanup io_status in BuildTable and table builders
       assert(!s.ok() || io_s.ok());

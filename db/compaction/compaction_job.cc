@@ -41,6 +41,7 @@
 #include "logging/logging.h"
 #include "monitoring/iostats_context_imp.h"
 #include "monitoring/thread_status_util.h"
+#include "monitoring/vcomp_compaction_profiler.h"
 #include "options/configurable_helper.h"
 #include "options/options_helper.h"
 #include "port/port.h"
@@ -57,6 +58,7 @@
 #include "table/table_builder.h"
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
+#include "util/defer.h"
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -206,6 +208,102 @@ CompactionJob::~CompactionJob() {
   ThreadStatusUtil::ResetThreadStatus();
 }
 
+void CompactionJob::AddCompactionBreakdownMicros(
+    std::atomic<uint64_t>& counter, uint64_t start_micros) {
+  const uint64_t now_micros = db_options_.clock->NowMicros();
+  counter.fetch_add(now_micros >= start_micros ? now_micros - start_micros : 0,
+                    std::memory_order_relaxed);
+}
+
+void CompactionJob::AddCompactionBreakdownNanos(
+    std::atomic<uint64_t>& counter, uint64_t nanos) {
+  if (nanos > 0) {
+    counter.fetch_add(nanos, std::memory_order_relaxed);
+  }
+}
+
+void CompactionJob::LogCompactionBreakdown(const Status& status) const {
+  if (compact_ == nullptr || compact_->compaction == nullptr) {
+    return;
+  }
+
+  const auto load = [](const std::atomic<uint64_t>& counter) {
+    return counter.load(std::memory_order_relaxed);
+  };
+  const auto& b = compaction_breakdown_stats_;
+  const auto* c = compact_->compaction;
+  size_t num_input_files = 0;
+  for (int input_level = 0; input_level < static_cast<int>(c->num_input_levels());
+       ++input_level) {
+    num_input_files += c->input_levels(input_level)->num_files;
+  }
+  const auto& stats = internal_stats_.output_level_stats;
+  const uint64_t total_tracked_micros =
+      load(b.prepare_micros) + load(b.init_micros) +
+      load(b.run_subcompactions_micros) + load(b.collect_errors_micros) +
+      load(b.sync_dirs_micros) + load(b.verify_output_micros) +
+      load(b.set_props_micros) + load(b.aggregate_stats_micros) +
+      load(b.input_stats_micros) + load(b.record_verify_micros) +
+      load(b.finalize_run_micros) + load(b.install_total_micros);
+  const uint64_t read_micros = load(b.read_nanos) / 1000;
+  const uint64_t write_micros = load(b.write_nanos) / 1000;
+  const uint64_t merge_micros = load(b.merge_nanos) / 1000;
+  const uint64_t compress_micros = load(b.compress_nanos) / 1000;
+  const uint64_t decompress_micros = load(b.decompress_nanos) / 1000;
+  const uint64_t sst_build_micros = load(b.sst_build_nanos) / 1000;
+  const uint64_t categorized_micros =
+      read_micros + write_micros + merge_micros + compress_micros +
+      decompress_micros + sst_build_micros;
+  const uint64_t other_micros =
+      total_tracked_micros > categorized_micros
+          ? total_tracked_micros - categorized_micros
+          : 0;
+
+  ROCKS_LOG_INFO(
+      db_options_.info_log,
+      "VCOMP_PERF_COMPACTION_BREAKDOWN job=%u cf=%s start_level=%d "
+      "output_level=%d reason=%s input_files=%zu output_files=%d "
+      "input_bytes=%" PRIu64 " output_bytes=%" PRIu64
+      " status=%s total_tracked_us=%" PRIu64 " prepare_us=%" PRIu64
+      " init_us=%" PRIu64 " run_subcompactions_us=%" PRIu64
+      " subcompaction_setup_us=%" PRIu64 " process_kv_us=%" PRIu64
+      " open_output_us=%" PRIu64 " finish_output_us=%" PRIu64
+      " finalize_subcompaction_us=%" PRIu64 " collect_errors_us=%" PRIu64
+      " sync_dirs_us=%" PRIu64 " verify_output_us=%" PRIu64
+      " set_props_us=%" PRIu64 " aggregate_stats_us=%" PRIu64
+      " input_stats_us=%" PRIu64 " record_verify_us=%" PRIu64
+      " finalize_run_us=%" PRIu64 " install_stats_us=%" PRIu64
+      " install_edit_us=%" PRIu64 " log_and_apply_us=%" PRIu64
+      " install_total_us=%" PRIu64 " compaction_run_us=%" PRIu64
+      " compaction_cpu_us=%" PRIu64 " bytes_read_non_output=%" PRIu64
+      " bytes_read_output=%" PRIu64 " bytes_written=%" PRIu64
+      " read_us=%" PRIu64 " write_us=%" PRIu64 " merge_us=%" PRIu64
+      " compress_us=%" PRIu64 " decompress_us=%" PRIu64
+      " sst_build_us=%" PRIu64
+      " other_us=%" PRIu64
+      " compression=%s",
+      job_id_, c->column_family_data()->GetName().c_str(), c->start_level(),
+      c->output_level(), GetCompactionReasonString(c->compaction_reason()),
+      num_input_files, stats.num_output_files, c->CalculateTotalInputSize(),
+      internal_stats_.TotalBytesWritten(), status.ok() ? "ok" : "error",
+      total_tracked_micros, load(b.prepare_micros), load(b.init_micros),
+      load(b.run_subcompactions_micros), load(b.subcompaction_setup_micros),
+      load(b.process_kv_micros), load(b.open_output_micros),
+      load(b.finish_output_micros), load(b.finalize_subcompaction_micros),
+      load(b.collect_errors_micros), load(b.sync_dirs_micros),
+      load(b.verify_output_micros), load(b.set_props_micros),
+      load(b.aggregate_stats_micros), load(b.input_stats_micros),
+      load(b.record_verify_micros), load(b.finalize_run_micros),
+      load(b.install_stats_micros), load(b.install_edit_micros),
+      load(b.log_and_apply_micros), load(b.install_total_micros), stats.micros,
+      stats.cpu_micros, stats.bytes_read_non_output_levels,
+      stats.bytes_read_output_level, stats.bytes_written, read_micros,
+      write_micros, merge_micros, compress_micros, decompress_micros,
+      sst_build_micros, other_micros,
+      CompressionTypeToString(c->output_compression()).c_str());
+  LogFlush(db_options_.info_log);
+}
+
 void CompactionJob::ReportStartedCompaction(Compaction* compaction) {
   ThreadStatusUtil::SetThreadOperationProperty(ThreadStatus::COMPACTION_JOB_ID,
                                                job_id_);
@@ -258,6 +356,7 @@ void CompactionJob::Prepare(
         known_single_subcompact,
     const CompactionProgress& compaction_progress,
     log::Writer* compaction_progress_writer) {
+  const uint64_t breakdown_start_micros = db_options_.clock->NowMicros();
   db_mutex_->AssertHeld();
   AutoThreadOperationStageUpdater stage_updater(
       ThreadStatus::STAGE_COMPACTION_PREPARE);
@@ -406,6 +505,8 @@ void CompactionJob::Prepare(
                                    c->GetKeepInLastLevelThroughSeqno());
 
   options_file_number_ = versions_->options_file_number();
+  AddCompactionBreakdownMicros(compaction_breakdown_stats_.prepare_micros,
+                               breakdown_start_micros);
 }
 
 void CompactionJob::MaybeAssignCompactionProgressAndWriter(
@@ -992,48 +1093,81 @@ void CompactionJob::FinalizeCompactionRun(
 }
 
 Status CompactionJob::Run() {
+  uint64_t breakdown_start_micros = db_options_.clock->NowMicros();
   InitializeCompactionRun();
+  AddCompactionBreakdownMicros(compaction_breakdown_stats_.init_micros,
+                               breakdown_start_micros);
 
   const uint64_t start_micros = db_options_.clock->NowMicros();
 
+  breakdown_start_micros = db_options_.clock->NowMicros();
   RunSubcompactions();
+  AddCompactionBreakdownMicros(
+      compaction_breakdown_stats_.run_subcompactions_micros,
+      breakdown_start_micros);
 
   UpdateTimingStats(start_micros);
 
   TEST_SYNC_POINT("CompactionJob::Run:BeforeVerify");
 
+  breakdown_start_micros = db_options_.clock->NowMicros();
   Status status = CollectSubcompactionErrors();
+  AddCompactionBreakdownMicros(compaction_breakdown_stats_.collect_errors_micros,
+                               breakdown_start_micros);
 
   if (status.ok()) {
+    breakdown_start_micros = db_options_.clock->NowMicros();
     status = SyncOutputDirectories();
+    AddCompactionBreakdownMicros(compaction_breakdown_stats_.sync_dirs_micros,
+                                 breakdown_start_micros);
   }
 
   if (status.ok()) {
+    breakdown_start_micros = db_options_.clock->NowMicros();
     status = VerifyOutputFiles();
+    AddCompactionBreakdownMicros(compaction_breakdown_stats_.verify_output_micros,
+                                 breakdown_start_micros);
   }
 
   if (status.ok()) {
+    breakdown_start_micros = db_options_.clock->NowMicros();
     SetOutputTableProperties();
+    AddCompactionBreakdownMicros(compaction_breakdown_stats_.set_props_micros,
+                                 breakdown_start_micros);
   }
 
+  breakdown_start_micros = db_options_.clock->NowMicros();
   AggregateSubcompactionOutputAndJobStats();
+  AddCompactionBreakdownMicros(
+      compaction_breakdown_stats_.aggregate_stats_micros,
+      breakdown_start_micros);
 
   uint64_t num_input_range_del = 0;
+  breakdown_start_micros = db_options_.clock->NowMicros();
   bool stats_built_from_input_table_prop =
       UpdateInternalStatsFromInputFiles(&num_input_range_del);
+  AddCompactionBreakdownMicros(compaction_breakdown_stats_.input_stats_micros,
+                               breakdown_start_micros);
 
   if (status.ok()) {
+    breakdown_start_micros = db_options_.clock->NowMicros();
     status = VerifyCompactionRecordCounts(stats_built_from_input_table_prop,
                                           num_input_range_del);
+    AddCompactionBreakdownMicros(compaction_breakdown_stats_.record_verify_micros,
+                                 breakdown_start_micros);
   }
 
+  breakdown_start_micros = db_options_.clock->NowMicros();
   FinalizeCompactionRun(status, stats_built_from_input_table_prop,
                         num_input_range_del);
+  AddCompactionBreakdownMicros(compaction_breakdown_stats_.finalize_run_micros,
+                               breakdown_start_micros);
 
   return status;
 }
 
 Status CompactionJob::Install(bool* compaction_released) {
+  const uint64_t install_total_start_micros = db_options_.clock->NowMicros();
   assert(compact_);
 
   AutoThreadOperationStageUpdater stage_updater(
@@ -1045,8 +1179,11 @@ Status CompactionJob::Install(bool* compaction_released) {
   assert(cfd);
 
   int output_level = compact_->compaction->output_level();
+  uint64_t breakdown_start_micros = db_options_.clock->NowMicros();
   cfd->internal_stats()->AddCompactionStats(output_level, thread_pri_,
                                             internal_stats_);
+  AddCompactionBreakdownMicros(compaction_breakdown_stats_.install_stats_micros,
+                               breakdown_start_micros);
 
   if (status.ok()) {
     status = InstallCompactionResults(compaction_released);
@@ -1197,6 +1334,10 @@ Status CompactionJob::Install(bool* compaction_released) {
     stream << "proximal_level_bytes_written_blob"
            << pl_stats.bytes_written_blob;
   }
+
+  AddCompactionBreakdownMicros(compaction_breakdown_stats_.install_total_micros,
+                               install_total_start_micros);
+  LogCompactionBreakdown(status);
 
   CleanupCompaction();
   return status;
@@ -1494,7 +1635,8 @@ CompactionJob::CreateFileHandlers(SubcompactionState* sub_compact,
 Status CompactionJob::ProcessKeyValue(
     SubcompactionState* sub_compact, ColumnFamilyData* cfd,
     CompactionIterator* c_iter, const CompactionFileOpenFunc& open_file_func,
-    const CompactionFileCloseFunc& close_file_func, uint64_t& prev_cpu_micros) {
+    const CompactionFileCloseFunc& close_file_func,
+    uint64_t& prev_cpu_micros) {
   Status status;
   const uint64_t kRecordStatsEvery = 1000;
   [[maybe_unused]] const std::optional<const Slice> end = sub_compact->end;
@@ -1566,7 +1708,8 @@ Status CompactionJob::ProcessKeyValue(
                                         &prev_iter_output_internal_key);
     prev_iter_output_internal_key.sequence = ikey.sequence;
     prev_iter_output_internal_key.type = ikey.type;
-    c_iter->Next();
+    VCompCompactionProfileMeasureExclusiveMerge(
+        db_options_.clock, [&]() { c_iter->Next(); });
 
 #ifndef NDEBUG
     bool stop = false;
@@ -1726,6 +1869,43 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     return;
   }
 
+  std::atomic<uint64_t> local_read_nanos{0};
+  std::atomic<uint64_t> local_write_nanos{0};
+  std::atomic<uint64_t> local_merge_nanos{0};
+  std::atomic<uint64_t> local_compress_nanos{0};
+  std::atomic<uint64_t> local_decompress_nanos{0};
+  std::atomic<uint64_t> local_sst_build_nanos{0};
+  VCompCompactionProfileCounters profile_counters;
+  profile_counters.clock = db_options_.clock;
+  profile_counters.read_nanos = &local_read_nanos;
+  profile_counters.write_nanos = &local_write_nanos;
+  profile_counters.merge_nanos = &local_merge_nanos;
+  profile_counters.compress_nanos = &local_compress_nanos;
+  profile_counters.decompress_nanos = &local_decompress_nanos;
+  profile_counters.sst_build_nanos = &local_sst_build_nanos;
+  VCompCompactionProfileScope profile_scope(&profile_counters);
+  Defer flush_profile_counters([this, &local_read_nanos, &local_write_nanos,
+                                &local_merge_nanos, &local_compress_nanos,
+                                &local_decompress_nanos,
+                                &local_sst_build_nanos]() {
+    AddCompactionBreakdownNanos(compaction_breakdown_stats_.read_nanos,
+                                local_read_nanos.load(std::memory_order_relaxed));
+    AddCompactionBreakdownNanos(compaction_breakdown_stats_.write_nanos,
+                                local_write_nanos.load(std::memory_order_relaxed));
+    AddCompactionBreakdownNanos(compaction_breakdown_stats_.merge_nanos,
+                                local_merge_nanos.load(std::memory_order_relaxed));
+    AddCompactionBreakdownNanos(
+        compaction_breakdown_stats_.compress_nanos,
+        local_compress_nanos.load(std::memory_order_relaxed));
+    AddCompactionBreakdownNanos(
+        compaction_breakdown_stats_.decompress_nanos,
+        local_decompress_nanos.load(std::memory_order_relaxed));
+    AddCompactionBreakdownNanos(
+        compaction_breakdown_stats_.sst_build_nanos,
+        local_sst_build_nanos.load(std::memory_order_relaxed));
+  });
+
+  uint64_t breakdown_start_micros = db_options_.clock->NowMicros();
   AutoThreadOperationStageUpdater stage_updater(
       ThreadStatus::STAGE_COMPACTION_PROCESS_KV);
 
@@ -1740,6 +1920,9 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       compaction_filter_from_factory);
   if (!filter_status.ok()) {
     sub_compact->status = filter_status;
+    AddCompactionBreakdownMicros(
+        compaction_breakdown_stats_.subcompaction_setup_micros,
+        breakdown_start_micros);
     return;
   }
 
@@ -1760,9 +1943,13 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       MaybeResumeSubcompactionProgressOnInputIterator(sub_compact, input_iter);
 
   if (status.IsNotFound()) {
-    input_iter->SeekToFirst();
+    VCompCompactionProfileMeasureExclusiveMerge(
+        db_options_.clock, [&]() { input_iter->SeekToFirst(); });
   } else if (!status.ok()) {
     sub_compact->status = status;
+    AddCompactionBreakdownMicros(
+        compaction_breakdown_stats_.subcompaction_setup_micros,
+        breakdown_start_micros);
     return;
   }
 
@@ -1778,7 +1965,8 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       CreateCompactionIterator(sub_compact, cfd, input_iter, compaction_filter,
                                merge, blob_resources, write_options);
   assert(c_iter);
-  c_iter->SeekToFirst();
+  VCompCompactionProfileMeasureExclusiveMerge(
+      db_options_.clock, [&]() { c_iter->SeekToFirst(); });
 
   TEST_SYNC_POINT("CompactionJob::Run():Inprogress");
   TEST_SYNC_POINT_CALLBACK("CompactionJob::Run():PausingManualCompaction:1",
@@ -1788,15 +1976,26 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   auto [open_file_func, close_file_func] =
       CreateFileHandlers(sub_compact, boundaries);
 
+  AddCompactionBreakdownMicros(
+      compaction_breakdown_stats_.subcompaction_setup_micros,
+      breakdown_start_micros);
+
+  breakdown_start_micros = db_options_.clock->NowMicros();
   status = ProcessKeyValue(sub_compact, cfd, c_iter.get(), open_file_func,
                            close_file_func, prev_cpu_micros);
+  AddCompactionBreakdownMicros(compaction_breakdown_stats_.process_kv_micros,
+                               breakdown_start_micros);
 
   status = FinalizeProcessKeyValueStatus(cfd, input_iter, c_iter.get(), status);
 
+  breakdown_start_micros = db_options_.clock->NowMicros();
   FinalizeSubcompaction(sub_compact, status, open_file_func, close_file_func,
                         blob_resources.blob_file_builder.get(), c_iter.get(),
                         input_iter, start_cpu_micros, prev_cpu_micros,
                         io_stats);
+  AddCompactionBreakdownMicros(
+      compaction_breakdown_stats_.finalize_subcompaction_micros,
+      breakdown_start_micros);
 
   NotifyOnSubcompactionCompleted(sub_compact);
 }
@@ -1876,6 +2075,7 @@ Status CompactionJob::FinishCompactionOutputFile(
     const Slice& next_table_min_key, const Slice* comp_start_user_key,
     const Slice* comp_end_user_key, const CompactionIterator* c_iter,
     SubcompactionState* sub_compact, CompactionOutputs& outputs) {
+  const uint64_t breakdown_start_micros = db_options_.clock->NowMicros();
   AutoThreadOperationStageUpdater stage_updater(
       ThreadStatus::STAGE_COMPACTION_SYNC_FILE);
   assert(sub_compact != nullptr);
@@ -2056,6 +2256,8 @@ Status CompactionJob::FinishCompactionOutputFile(
     s = PersistSubcompactionProgress(sub_compact);
   }
   outputs.ResetBuilder();
+  AddCompactionBreakdownMicros(compaction_breakdown_stats_.finish_output_micros,
+                               breakdown_start_micros);
   return s;
 }
 
@@ -2146,6 +2348,7 @@ Status CompactionJob::InstallCompactionResults(bool* compaction_released) {
   assert(compact_);
 
   db_mutex_->AssertHeld();
+  const uint64_t edit_start_micros = db_options_.clock->NowMicros();
 
   const ReadOptions read_options(Env::IOActivity::kCompaction);
   const WriteOptions write_options(Env::IOActivity::kCompaction);
@@ -2231,11 +2434,16 @@ Status CompactionJob::InstallCompactionResults(bool* compaction_released) {
     *compaction_released = true;
   };
 
-  return versions_->LogAndApply(compaction->column_family_data(), read_options,
-                                write_options, edit, db_mutex_, db_directory_,
-                                /*new_descriptor_log=*/false,
-                                /*column_family_options=*/nullptr,
-                                manifest_wcb);
+  AddCompactionBreakdownMicros(compaction_breakdown_stats_.install_edit_micros,
+                               edit_start_micros);
+  const uint64_t log_apply_start_micros = db_options_.clock->NowMicros();
+  Status status = versions_->LogAndApply(
+      compaction->column_family_data(), read_options, write_options, edit,
+      db_mutex_, db_directory_, /*new_descriptor_log=*/false,
+      /*column_family_options=*/nullptr, manifest_wcb);
+  AddCompactionBreakdownMicros(compaction_breakdown_stats_.log_and_apply_micros,
+                               log_apply_start_micros);
+  return status;
 }
 
 void CompactionJob::RecordCompactionIOStats() {
@@ -2263,6 +2471,7 @@ void CompactionJob::RecordCompactionIOStats() {
 
 Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
                                                CompactionOutputs& outputs) {
+  const uint64_t breakdown_start_micros = db_options_.clock->NowMicros();
   assert(sub_compact != nullptr);
 
   // no need to lock because VersionSet::next_file_number_ is atomic
@@ -2314,6 +2523,8 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
         fname, job_id_, FileDescriptor(), kInvalidBlobFileNumber,
         TableProperties(), TableFileCreationReason::kCompaction, s,
         kUnknownFileChecksum, kUnknownFileChecksumFuncName);
+    AddCompactionBreakdownMicros(compaction_breakdown_stats_.open_output_micros,
+                                 breakdown_start_micros);
     return s;
   }
 
@@ -2368,6 +2579,9 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
                       " failed to generate unique id: %s.",
                       cfd->GetName().c_str(), job_id_, meta.fd.GetNumber(),
                       s.ToString().c_str());
+      AddCompactionBreakdownMicros(
+          compaction_breakdown_stats_.open_output_micros,
+          breakdown_start_micros);
       return s;
     }
 
@@ -2408,6 +2622,8 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
   outputs.NewBuilder(tboptions);
 
   LogFlush(db_options_.info_log);
+  AddCompactionBreakdownMicros(compaction_breakdown_stats_.open_output_micros,
+                               breakdown_start_micros);
   return s;
 }
 

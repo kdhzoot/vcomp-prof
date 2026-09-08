@@ -29,6 +29,7 @@
 #include "index_builder.h"
 #include "logging/logging.h"
 #include "memory/memory_allocator_impl.h"
+#include "monitoring/vcomp_compaction_profiler.h"
 #include "options/options_helper.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/comparator.h"
@@ -1902,9 +1903,13 @@ Status BlockBasedTableBuilder::CompressAndVerifyBlock(
            uncompressed_block_data.size()) >>
           10);
       compressed_output->ResetForSize(max_compressed_size);
-      status = compressor->CompressBlock(
-          uncompressed_block_data, compressed_output->data(),
-          &compressed_output->MutableSize(), &type, &working_area.compress);
+      {
+        VCompCompactionProfileTimer vcomp_compress_timer(
+            VCompCompactionProfileCompressCounter(), r->ioptions.clock);
+        status = compressor->CompressBlock(
+            uncompressed_block_data, compressed_output->data(),
+            &compressed_output->MutableSize(), &type, &working_area.compress);
+      }
 
       // Post-condition of Compressor::CompressBlock
       assert(type == kNoCompression || status.ok());

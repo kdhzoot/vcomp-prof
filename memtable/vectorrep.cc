@@ -12,6 +12,7 @@
 #include "db/memtable.h"
 #include "memory/arena.h"
 #include "memtable/stl_wrappers.h"
+#include "monitoring/vcomp_compaction_profiler.h"
 #include "port/port.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/utilities/options_type.h"
@@ -201,6 +202,9 @@ void VectorRep::Iterator::DoSort() const {
   if (!sorted_ && vrep_ != nullptr) {
     WriteLock l(&vrep_->rwlock_);
     if (!vrep_->sorted_) {
+      VCompCompactionProfileTimer sort_timer(
+          VCompCompactionProfileSortCounter(),
+          VCompCompactionProfileClock());
       std::sort(bucket_->begin(), bucket_->end(),
                 stl_wrappers::Compare(compare_));
       cit_ = bucket_->begin();
@@ -209,6 +213,8 @@ void VectorRep::Iterator::DoSort() const {
     sorted_ = true;
   }
   if (!sorted_) {
+    VCompCompactionProfileTimer sort_timer(
+        VCompCompactionProfileSortCounter(), VCompCompactionProfileClock());
     std::sort(bucket_->begin(), bucket_->end(),
               stl_wrappers::Compare(compare_));
     cit_ = bucket_->begin();

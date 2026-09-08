@@ -16,6 +16,7 @@
 #include "file/file_util.h"
 #include "monitoring/histogram.h"
 #include "monitoring/iostats_context_imp.h"
+#include "monitoring/vcomp_compaction_profiler.h"
 #include "port/port.h"
 #include "rocksdb/io_status.h"
 #include "rocksdb/system_clock.h"
@@ -525,8 +526,12 @@ IOStatus WritableFileWriter::SyncInternal(const IOOptions& opts,
   }
 
   if (use_fsync) {
+    VCompCompactionProfileTimer vcomp_write_timer(
+        VCompCompactionProfileWriteCounter(), clock_);
     s = writable_file_->Fsync(opts, nullptr);
   } else {
+    VCompCompactionProfileTimer vcomp_write_timer(
+        VCompCompactionProfileWriteCounter(), clock_);
     s = writable_file_->Sync(opts, nullptr);
   }
   if (ShouldNotifyListeners()) {
@@ -615,9 +620,13 @@ IOStatus WritableFileWriter::WriteBuffered(const IOOptions& opts,
         if (perform_data_verification_) {
           Crc32cHandoffChecksumCalculation(src, allowed, checksum_buf);
           v_info.checksum = Slice(checksum_buf, sizeof(uint32_t));
+          VCompCompactionProfileTimer vcomp_write_timer(
+              VCompCompactionProfileWriteCounter(), clock_);
           s = writable_file_->Append(Slice(src, allowed), opts, v_info,
                                      nullptr);
         } else {
+          VCompCompactionProfileTimer vcomp_write_timer(
+              VCompCompactionProfileWriteCounter(), clock_);
           s = writable_file_->Append(Slice(src, allowed), opts, nullptr);
         }
         if (!s.ok()) {
@@ -834,9 +843,13 @@ IOStatus WritableFileWriter::WriteDirect(const IOOptions& opts) {
       if (perform_data_verification_) {
         Crc32cHandoffChecksumCalculation(src, size, checksum_buf);
         v_info.checksum = Slice(checksum_buf, sizeof(uint32_t));
+        VCompCompactionProfileTimer vcomp_write_timer(
+            VCompCompactionProfileWriteCounter(), clock_);
         s = writable_file_->PositionedAppend(Slice(src, size), write_offset,
                                              opts, v_info, nullptr);
       } else {
+        VCompCompactionProfileTimer vcomp_write_timer(
+            VCompCompactionProfileWriteCounter(), clock_);
         s = writable_file_->PositionedAppend(Slice(src, size), write_offset,
                                              opts, nullptr);
       }
